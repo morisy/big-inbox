@@ -30,6 +30,8 @@ Open Inbox is a DocumentCloud Add-On that converts DocumentCloud documents into 
 - Dynamic collection titles from database metadata
 - Mobile-responsive design
 - Browser back/forward navigation support
+- **Gzip compression** - Content chunks are gzip-compressed (70-80% size reduction)
+- **Full-text body search** - Flexsearch-powered search across email body content
 
 ### Removed/Non-functional Features
 - **Starred emails** - Removed (was not implemented)
@@ -135,6 +137,48 @@ git push origin main
 - GitHub API: 100MB per file (we limit to 50MB)
 - localStorage: ~10MB (skip on mobile)
 - SQL.js can handle large databases client-side
+
+### Gzip Compression
+Content chunks are compressed with gzip (level 9) for optimal size reduction:
+- Typical compression ratio: 70-80% size reduction
+- Decompression handled client-side via pako library
+- Manifest includes `compressed: true` flag for each chunk
+- Backward compatible: loader checks file extension and manifest flag
+
+### Full-Text Body Search
+Uses Flexsearch for client-side full-text search across email bodies:
+- **Background indexing**: Chunks are indexed progressively using `requestIdleCallback`
+- **Combined search**: Results combine metadata matches (subject, sender, preview) with body matches
+- **Search indicator**: UI shows when body search is included in results
+- **Library**: Flexsearch 0.7.43 loaded from CDN
+
+#### How It Works
+1. On page load, Flexsearch document index is initialized
+2. Chunks are loaded and indexed in the background
+3. When searching, both metadata (SQL) and body (Flexsearch) are queried
+4. Results are merged and deduplicated by document_id
+5. Search placeholder updates when body search becomes available
+
+### Service Worker (Offline Support)
+A service worker (`sw.js`) provides offline caching:
+- **Static assets**: HTML, JS, CSS cached on install
+- **Chunk caching**: Content chunks cached on first load
+- **Stale-while-revalidate**: Static assets served from cache while updating in background
+- **Cache-first for data**: Chunks and databases served from cache when offline
+
+### Adaptive Chunk Sizing
+Chunks are now sized based on content rather than fixed email count:
+- **Target size**: ~1.5MB compressed per chunk
+- **Dynamic estimation**: Samples first emails to estimate compression ratio
+- **Bounds**: Minimum 50 emails, maximum 1000 emails per chunk
+- **Better balance**: Large emails get fewer per chunk, small emails get more
+
+### Smart Prefetching
+Multiple prefetching strategies for faster email access:
+- **Adjacent chunks**: Prefetches ±1 chunk around current view
+- **Sender-based**: When viewing an email, prefetches other emails from same sender
+- **Scroll direction**: Can prefetch in scroll direction (up/down)
+- **Background prefetch**: Optional full collection prefetch for offline use
 
 ## Regex Email Extraction
 

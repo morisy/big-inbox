@@ -1,6 +1,7 @@
 /**
  * Chunk Loader for Progressive Email Loading
  * Handles fetching, caching, and management of email content chunks
+ * Supports gzip compression via pako library
  */
 
 class ChunkLoader {
@@ -11,6 +12,7 @@ class ChunkLoader {
         this.memoryCache = new Map();
         this.loadingChunks = new Set();
         this.baseUrl = window.location.origin + window.location.pathname.replace(/[^/]*$/, '');
+        this.pakoAvailable = typeof pako !== 'undefined';
     }
     
     /**
@@ -108,12 +110,12 @@ class ChunkLoader {
      */
     async loadChunk(chunkId) {
         const cacheKey = `chunk_${chunkId}`;
-        
+
         // Check memory cache
         if (this.memoryCache.has(cacheKey)) {
             return this.memoryCache.get(cacheKey);
         }
-        
+
         // Prevent duplicate loading
         if (this.loadingChunks.has(chunkId)) {
             console.log(`Chunk ${chunkId} already loading, waiting...`);
@@ -121,48 +123,56 @@ class ChunkLoader {
             await this.waitForChunk(chunkId);
             return this.memoryCache.get(cacheKey);
         }
-        
+
         this.loadingChunks.add(chunkId);
-        
+
         try {
             const chunkInfo = this.manifest.chunks[chunkId];
             if (!chunkInfo) {
                 throw new Error(`Chunk ${chunkId} not found in manifest`);
             }
-            
+
             console.log(`Loading chunk ${chunkId} from ${chunkInfo.path}`);
-            
+
             // Construct URL
             const chunkUrl = this.baseUrl + chunkInfo.path;
-            
+
             // Fetch chunk
             const response = await fetch(chunkUrl);
             if (!response.ok) {
                 throw new Error(`Failed to load chunk: ${response.status}`);
             }
-            
+
             // Handle gzipped content
             let data;
-            if (chunkInfo.path.endsWith('.gz')) {
-                // Browser should auto-decompress if server sends correct headers
-                // Otherwise, we'd need pako or similar library
-                data = await response.json();
+            const isCompressed = chunkInfo.compressed || chunkInfo.path.endsWith('.gz');
+
+            if (isCompressed) {
+                if (!this.pakoAvailable) {
+                    throw new Error('Pako library required for gzip decompression');
+                }
+
+                // Fetch as ArrayBuffer and decompress with pako
+                const compressedData = await response.arrayBuffer();
+                const decompressed = pako.ungzip(new Uint8Array(compressedData), { to: 'string' });
+                data = JSON.parse(decompressed);
+                console.log(`Chunk ${chunkId} decompressed: ${compressedData.byteLength} -> ${decompressed.length} bytes`);
             } else {
                 data = await response.json();
             }
-            
+
             // Cache in memory
             this.memoryCache.set(cacheKey, data);
-            
+
             // Cache individual emails for quick access
             Object.keys(data).forEach(docId => {
                 this.memoryCache.set(docId, data[docId]);
             });
-            
+
             console.log(`Chunk ${chunkId} loaded: ${Object.keys(data).length} emails`);
-            
+
             return data;
-            
+
         } catch (error) {
             console.error(`Failed to load chunk ${chunkId}:`, error);
             throw error;
@@ -210,15 +220,121 @@ class ChunkLoader {
      */
     async prefetchAdjacentChunks(currentChunkId) {
         const prefetchRange = 1; // Prefetch 1 chunk in each direction
-        
+
         for (let offset = -prefetchRange; offset <= prefetchRange; offset++) {
             if (offset === 0) continue; // Skip current chunk
-            
+
             const targetChunkId = currentChunkId + offset;
             if (targetChunkId >= 0 && targetChunkId < this.manifest.chunks.length) {
                 this.prefetchChunk(targetChunkId);
             }
         }
+    }
+
+    /**
+     * Prefetch chunks containing emails from a specific sender
+     * @param {string} senderEmail - Email address of the sender
+     * @param {object} db - SQL.js database instance
+     */
+    async prefetchSenderChunks(senderEmail, db) {
+        if (!db || !senderEmail) return;
+
+        try {
+            // Query database for all chunks containing this sender's emails
+            const result = db.exec(`
+                SELECT DISTINCT chunk_id FROM emails
+                WHERE sender_email = ?
+                ORDER BY chunk_id
+                LIMIT 5
+            `, [senderEmail]);
+
+            if (result.length > 0 && result[0].values) {
+                const chunkIds = result[0].values.map(row => row[0]);
+                console.log(`Prefetching ${chunkIds.length} chunks for sender: ${senderEmail}`);
+
+                // Prefetch chunks in priority order (first few only)
+                for (const chunkId of chunkIds.slice(0, 3)) {
+                    this.prefetchChunk(chunkId);
+                }
+            }
+        } catch (error) {
+            console.warn('Failed to prefetch sender chunks:', error);
+        }
+    }
+
+    /**
+     * Prefetch chunks based on scroll direction prediction
+     * @param {string} direction - 'up' or 'down'
+     * @param {number} currentChunkId - Current visible chunk
+     */
+    async prefetchScrollDirection(direction, currentChunkId) {
+        if (!this.manifest) return;
+
+        const prefetchCount = 2; // Prefetch 2 chunks in scroll direction
+
+        if (direction === 'down') {
+            // User scrolling down - prefetch newer chunks (higher IDs)
+            for (let i = 1; i <= prefetchCount; i++) {
+                const targetChunkId = currentChunkId + i;
+                if (targetChunkId < this.manifest.chunks.length) {
+                    this.prefetchChunk(targetChunkId);
+                }
+            }
+        } else if (direction === 'up') {
+            // User scrolling up - prefetch older chunks (lower IDs)
+            for (let i = 1; i <= prefetchCount; i++) {
+                const targetChunkId = currentChunkId - i;
+                if (targetChunkId >= 0) {
+                    this.prefetchChunk(targetChunkId);
+                }
+            }
+        }
+    }
+
+    /**
+     * Prefetch all chunks in the background during idle time
+     * Useful for preparing offline access
+     */
+    async prefetchAllChunks() {
+        if (!this.manifest) return;
+
+        console.log('Starting background prefetch of all chunks...');
+        const totalChunks = this.manifest.chunks.length;
+        let prefetchedCount = 0;
+
+        for (let i = 0; i < totalChunks; i++) {
+            if (this.memoryCache.has(`chunk_${i}`)) {
+                prefetchedCount++;
+                continue;
+            }
+
+            // Use idle callback if available for non-blocking prefetch
+            await new Promise(resolve => {
+                if (typeof requestIdleCallback !== 'undefined') {
+                    requestIdleCallback(async () => {
+                        try {
+                            await this.loadChunk(i);
+                            prefetchedCount++;
+                        } catch (error) {
+                            console.warn(`Failed to prefetch chunk ${i}:`, error);
+                        }
+                        resolve();
+                    }, { timeout: 10000 });
+                } else {
+                    setTimeout(async () => {
+                        try {
+                            await this.loadChunk(i);
+                            prefetchedCount++;
+                        } catch (error) {
+                            console.warn(`Failed to prefetch chunk ${i}:`, error);
+                        }
+                        resolve();
+                    }, 500);
+                }
+            });
+        }
+
+        console.log(`Background prefetch complete: ${prefetchedCount}/${totalChunks} chunks loaded`);
     }
     
     /**

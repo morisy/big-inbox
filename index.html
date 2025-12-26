@@ -547,6 +547,8 @@
 
     <!-- Scripts -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/flexsearch@0.7.43/dist/flexsearch.bundle.min.js"></script>
     <script src="js/chunk-loader.js"></script>
     <script>
         // Global state
@@ -558,6 +560,8 @@
         let searchQuery = '';
         let sortBy = 'date_desc';
         let isChunkedMode = false;
+        let fullTextIndex = null; // Flexsearch index for body search
+        let indexedChunks = new Set(); // Track which chunks are indexed
 
         // Initialize application
         async function initApp() {
@@ -619,36 +623,175 @@
         // Initialize chunked mode
         async function initChunkedMode(collectionId) {
             console.log('Initializing chunked mode for collection:', collectionId);
-            
+
             // Initialize SQL.js for metadata
             SQL = await initSqlJs({
                 locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${file}`
             });
-            
+
             // Load metadata database
             const metadataUrl = `databases/${collectionId}/metadata.db`;
             const response = await fetch(metadataUrl);
             if (!response.ok) {
                 throw new Error(`Failed to load metadata database: ${response.status} ${response.statusText}`);
             }
-            
+
             const buffer = await response.arrayBuffer();
             const data = new Uint8Array(buffer);
             db = new SQL.Database(data);
-            
+
             console.log('Metadata database loaded');
-            
+
             // Initialize chunk loader
             const manifestUrl = `databases/${collectionId}/manifest.json`;
             chunkLoader = new window.EnhancedChunkLoader(collectionId, manifestUrl);
             await chunkLoader.initialize();
-            
+
             console.log('Chunk loader initialized');
-            
+
+            // Initialize Flexsearch for full-text body search
+            initFullTextSearch();
+            console.log('Full-text search index initialized');
+
             // Update collection name
             const collectionInfo = db.exec('SELECT display_name FROM collection_info LIMIT 1');
             if (collectionInfo.length > 0) {
                 document.getElementById('collection-name').textContent = collectionInfo[0].values[0][0];
+            }
+
+            // Start background indexing of all chunks
+            startBackgroundIndexing();
+        }
+
+        // Initialize Flexsearch index
+        function initFullTextSearch() {
+            if (typeof FlexSearch === 'undefined') {
+                console.warn('FlexSearch not available, body search disabled');
+                return;
+            }
+
+            fullTextIndex = new FlexSearch.Document({
+                document: {
+                    id: 'id',
+                    index: ['body', 'subject', 'sender', 'full_text'],
+                    store: ['document_id', 'chunk_id']
+                },
+                tokenize: 'forward',
+                cache: true,
+                worker: false // Use main thread for simplicity
+            });
+
+            indexedChunks = new Set();
+            console.log('FlexSearch document index created');
+        }
+
+        // Index a chunk's content for full-text search
+        async function indexChunkContent(chunkId, chunkData) {
+            if (!fullTextIndex || indexedChunks.has(chunkId)) {
+                return;
+            }
+
+            console.log(`Indexing chunk ${chunkId} for full-text search...`);
+            const startTime = performance.now();
+
+            Object.entries(chunkData).forEach(([documentId, content]) => {
+                fullTextIndex.add({
+                    id: documentId,
+                    document_id: documentId,
+                    chunk_id: chunkId,
+                    body: content.body || '',
+                    full_text: content.full_text || '',
+                    subject: '', // Already in metadata, but include for combined search
+                    sender: ''
+                });
+            });
+
+            indexedChunks.add(chunkId);
+            const elapsed = performance.now() - startTime;
+            console.log(`Chunk ${chunkId} indexed: ${Object.keys(chunkData).length} emails in ${elapsed.toFixed(0)}ms`);
+        }
+
+        // Background indexing of all chunks
+        async function startBackgroundIndexing() {
+            if (!chunkLoader || !chunkLoader.manifest || !fullTextIndex) {
+                return;
+            }
+
+            console.log('Starting background indexing of all chunks...');
+            const totalChunks = chunkLoader.manifest.chunks.length;
+
+            // Index chunks one at a time in the background
+            for (let i = 0; i < totalChunks; i++) {
+                if (indexedChunks.has(i)) continue;
+
+                // Use requestIdleCallback if available, otherwise setTimeout
+                await new Promise(resolve => {
+                    if (typeof requestIdleCallback !== 'undefined') {
+                        requestIdleCallback(async () => {
+                            try {
+                                const chunkData = await chunkLoader.loadChunk(i);
+                                await indexChunkContent(i, chunkData);
+                            } catch (error) {
+                                console.warn(`Failed to index chunk ${i}:`, error);
+                            }
+                            resolve();
+                        }, { timeout: 5000 });
+                    } else {
+                        setTimeout(async () => {
+                            try {
+                                const chunkData = await chunkLoader.loadChunk(i);
+                                await indexChunkContent(i, chunkData);
+                            } catch (error) {
+                                console.warn(`Failed to index chunk ${i}:`, error);
+                            }
+                            resolve();
+                        }, 100);
+                    }
+                });
+            }
+
+            console.log(`Background indexing complete: ${indexedChunks.size}/${totalChunks} chunks indexed`);
+            updateSearchPlaceholder();
+        }
+
+        // Update search placeholder to indicate body search is available
+        function updateSearchPlaceholder() {
+            const searchBox = document.querySelector('.search-box');
+            if (searchBox && fullTextIndex && indexedChunks.size > 0) {
+                searchBox.placeholder = 'Search emails (including body text)...';
+            }
+        }
+
+        // Search full-text index for body content
+        async function searchFullText(query) {
+            if (!fullTextIndex || indexedChunks.size === 0) {
+                return [];
+            }
+
+            try {
+                const results = fullTextIndex.search(query, {
+                    limit: 500,
+                    enrich: true
+                });
+
+                // Extract document IDs from results
+                const documentIds = new Set();
+                results.forEach(fieldResult => {
+                    if (fieldResult.result) {
+                        fieldResult.result.forEach(item => {
+                            if (item.doc) {
+                                documentIds.add(item.doc.document_id);
+                            } else {
+                                documentIds.add(item);
+                            }
+                        });
+                    }
+                });
+
+                return Array.from(documentIds);
+            } catch (error) {
+                console.error('Full-text search error:', error);
+                return [];
             }
         }
 
@@ -687,8 +830,9 @@
                 console.log('Loading email list...');
                 console.log('Current search query:', searchQuery);
                 console.log('Is chunked mode:', isChunkedMode);
+
                 let query = 'SELECT ';
-                
+
                 if (isChunkedMode) {
                     // Chunked mode - select from metadata
                     query += 'email_id, document_id, sender_email, sender_name, recipient_email, recipient_name, subject, preview, date_sent, chunk_id';
@@ -696,15 +840,44 @@
                     // Legacy mode - select everything
                     query += 'document_id, sender_email, sender_name, recipient_email, recipient_name, subject, preview, date_sent, body, metadata';
                 }
-                
+
                 query += ' FROM emails';
-                
-                // Add search filter
+
+                // Build WHERE clause
+                let whereConditions = [];
+
+                // Add metadata search filter (subject, sender, preview)
                 if (searchQuery) {
-                    // Use LIKE search for now (FTS5 not available in SQL.js)
-                    query += ` WHERE subject LIKE '%${searchQuery}%' OR sender_name LIKE '%${searchQuery}%' OR sender_email LIKE '%${searchQuery}%' OR preview LIKE '%${searchQuery}%'`;
+                    const escapedQuery = searchQuery.replace(/'/g, "''");
+                    whereConditions.push(`(subject LIKE '%${escapedQuery}%' OR sender_name LIKE '%${escapedQuery}%' OR sender_email LIKE '%${escapedQuery}%' OR preview LIKE '%${escapedQuery}%')`);
                 }
-                
+
+                // If we have a search query and full-text index, also search body content
+                let fullTextDocIds = [];
+                if (searchQuery && isChunkedMode && fullTextIndex && indexedChunks.size > 0) {
+                    console.log('Performing full-text body search...');
+                    fullTextDocIds = await searchFullText(searchQuery);
+                    console.log(`Full-text search found ${fullTextDocIds.length} matches in body`);
+
+                    if (fullTextDocIds.length > 0) {
+                        // Clear metadata-only conditions and search by document IDs instead
+                        // This combines metadata + body search results
+                        const quotedIds = fullTextDocIds.map(id => `'${id.replace(/'/g, "''")}'`).join(',');
+                        const metadataCondition = whereConditions.length > 0 ? whereConditions[0] : null;
+
+                        if (metadataCondition) {
+                            // Combine: match in metadata OR match in body
+                            whereConditions = [`(${metadataCondition} OR document_id IN (${quotedIds}))`];
+                        } else {
+                            whereConditions = [`document_id IN (${quotedIds})`];
+                        }
+                    }
+                }
+
+                if (whereConditions.length > 0) {
+                    query += ' WHERE ' + whereConditions.join(' AND ');
+                }
+
                 // Add sorting
                 switch (sortBy) {
                     case 'date_asc':
@@ -719,11 +892,10 @@
                     default:
                         query += ' ORDER BY date_sent DESC';
                 }
-                
+
                 console.log('Executing query:', query);
-                console.log('Search query:', searchQuery);
-                
-                // Execute query (LIKE search has searchQuery embedded in string)
+
+                // Execute query
                 let result;
                 try {
                     result = db.exec(query);
@@ -733,7 +905,7 @@
                     console.error('Failed query:', query);
                     throw queryError;
                 }
-                
+
                 if (result.length > 0) {
                     emails = result[0].values.map(row => {
                         const email = {};
@@ -745,37 +917,49 @@
                 } else {
                     emails = [];
                 }
-                
+
                 console.log(`Loaded ${emails.length} emails`);
-                
+
                 // Update UI
-                updateEmailCount();
-                updateSearchResultsHeader();
-                
+                updateEmailCount(fullTextDocIds.length > 0);
+                updateSearchResultsHeader(fullTextDocIds.length > 0);
+
                 // Render email list
                 renderEmailList();
-                
+
             } catch (error) {
                 console.error('Failed to load emails:', error);
                 showError('Failed to load emails: ' + error.message);
             }
         }
 
-        function updateEmailCount() {
+        function updateEmailCount(includesBodySearch = false) {
             const count = emails.length;
-            const countText = searchQuery ? 
-                `${count} results${searchQuery ? ` for "${searchQuery}"` : ''}` : 
-                `${count} emails`;
-            
+            let countText;
+            if (searchQuery) {
+                countText = `${count} results for "${searchQuery}"`;
+                if (includesBodySearch) {
+                    countText += ' (incl. body)';
+                }
+            } else {
+                countText = `${count} emails`;
+            }
+
             document.getElementById('email-count').textContent = countText;
             document.getElementById('inbox-count').textContent = count.toString();
         }
 
-        function updateSearchResultsHeader() {
+        function updateSearchResultsHeader(includesBodySearch = false) {
             const header = document.getElementById('search-results-header');
             if (searchQuery) {
                 header.style.display = 'block';
-                header.textContent = `Search results for "${searchQuery}" (${emails.length} found)`;
+                let headerText = `Search results for "${searchQuery}" (${emails.length} found)`;
+                if (includesBodySearch) {
+                    headerText += ' - includes body text search';
+                } else if (isChunkedMode && indexedChunks.size === 0) {
+                    headerText += ' - body search loading...';
+                }
+                header.textContent = headerText;
             } else {
                 header.style.display = 'none';
             }
@@ -935,6 +1119,11 @@
                         if (email.chunk_id !== undefined) {
                             chunkLoader.prefetchAdjacentChunks(email.chunk_id);
                         }
+
+                        // Prefetch chunks from this sender (smart prefetching)
+                        if (email.sender_email && db) {
+                            chunkLoader.prefetchSenderChunks(email.sender_email, db);
+                        }
                     } else {
                         throw new Error('Email content not found');
                     }
@@ -1075,8 +1264,36 @@
             `;
         }
 
+        // Register Service Worker for offline support
+        async function registerServiceWorker() {
+            if ('serviceWorker' in navigator) {
+                try {
+                    const registration = await navigator.serviceWorker.register('./sw.js');
+                    console.log('Service Worker registered:', registration.scope);
+
+                    // Handle updates
+                    registration.addEventListener('updatefound', () => {
+                        const newWorker = registration.installing;
+                        console.log('Service Worker update found');
+
+                        newWorker.addEventListener('statechange', () => {
+                            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                                console.log('New Service Worker available');
+                                // Could show update notification here
+                            }
+                        });
+                    });
+                } catch (error) {
+                    console.warn('Service Worker registration failed:', error);
+                }
+            }
+        }
+
         // Start the application
-        window.addEventListener('DOMContentLoaded', initApp);
+        window.addEventListener('DOMContentLoaded', () => {
+            registerServiceWorker();
+            initApp();
+        });
     </script>
 </body>
 </html>
