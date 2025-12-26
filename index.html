@@ -431,6 +431,133 @@
             color: #d93025;
             margin: 20px;
         }
+
+        /* Search Highlighting */
+        .search-highlight {
+            background-color: #fff3cd;
+            padding: 0 2px;
+            border-radius: 2px;
+            font-weight: 500;
+        }
+
+        .search-highlight-body {
+            background-color: #fff3cd;
+            padding: 1px 3px;
+            border-radius: 3px;
+        }
+
+        /* Progress Indicators */
+        .progress-container {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            background: white;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.15);
+            padding: 12px 16px;
+            min-width: 250px;
+            z-index: 1000;
+            font-size: 13px;
+            transition: opacity 0.3s, transform 0.3s;
+        }
+
+        .progress-container.hidden {
+            opacity: 0;
+            transform: translateY(20px);
+            pointer-events: none;
+        }
+
+        .progress-bar {
+            height: 4px;
+            background: #e0e0e0;
+            border-radius: 2px;
+            margin-top: 8px;
+            overflow: hidden;
+        }
+
+        .progress-bar-fill {
+            height: 100%;
+            background: #1a73e8;
+            border-radius: 2px;
+            transition: width 0.3s ease;
+        }
+
+        .progress-text {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            color: #5f6368;
+        }
+
+        .progress-icon {
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+
+        /* Thread Grouping */
+        .thread-group {
+            border-left: 3px solid #1a73e8;
+            margin-left: 20px;
+        }
+
+        .thread-group .email-item {
+            border-left: none;
+        }
+
+        .thread-header {
+            display: flex;
+            align-items: center;
+            padding: 8px 16px;
+            background: #f8f9fa;
+            cursor: pointer;
+            font-size: 13px;
+            color: #5f6368;
+        }
+
+        .thread-header:hover {
+            background: #f1f3f4;
+        }
+
+        .thread-toggle {
+            margin-right: 8px;
+            transition: transform 0.2s;
+        }
+
+        .thread-toggle.collapsed {
+            transform: rotate(-90deg);
+        }
+
+        .thread-count {
+            margin-left: 8px;
+            background: #e8eaed;
+            padding: 2px 8px;
+            border-radius: 10px;
+            font-size: 11px;
+        }
+
+        /* Virtual Scroll Container */
+        .virtual-scroll-container {
+            height: 100%;
+            overflow-y: auto;
+            position: relative;
+        }
+
+        .virtual-scroll-spacer {
+            position: absolute;
+            left: 0;
+            right: 0;
+            pointer-events: none;
+        }
+
+        .virtual-scroll-content {
+            position: absolute;
+            left: 0;
+            right: 0;
+        }
     </style>
 </head>
 <body>
@@ -489,7 +616,11 @@
                         <input type="checkbox" id="select-all">
                         <span id="email-count">Loading emails...</span>
                     </div>
-                    <div>
+                    <div style="display: flex; align-items: center; gap: 12px;">
+                        <label style="display: flex; align-items: center; gap: 4px; font-size: 13px; color: #5f6368; cursor: pointer;">
+                            <input type="checkbox" id="group-threads" style="cursor: pointer;">
+                            Group threads
+                        </label>
                         <select id="sort-by">
                             <option value="date_desc">Newest First</option>
                             <option value="date_asc">Oldest First</option>
@@ -545,6 +676,18 @@
         </div>
     </div>
 
+    <!-- Progress Indicator -->
+    <div id="progress-container" class="progress-container hidden">
+        <div class="progress-text">
+            <span id="progress-label">Loading...</span>
+            <span id="progress-icon" class="progress-icon">⟳</span>
+        </div>
+        <div class="progress-bar">
+            <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%"></div>
+        </div>
+        <div id="progress-detail" style="font-size: 11px; color: #80868b; margin-top: 4px;"></div>
+    </div>
+
     <!-- Scripts -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
@@ -562,6 +705,260 @@
         let isChunkedMode = false;
         let fullTextIndex = null; // Flexsearch index for body search
         let indexedChunks = new Set(); // Track which chunks are indexed
+        let groupByThread = false; // Thread grouping toggle
+        let virtualScrollState = null; // Virtual scroll state
+
+        // ==========================================
+        // Progress Indicator Functions
+        // ==========================================
+        function showProgress(label, detail = '') {
+            const container = document.getElementById('progress-container');
+            const labelEl = document.getElementById('progress-label');
+            const detailEl = document.getElementById('progress-detail');
+
+            labelEl.textContent = label;
+            detailEl.textContent = detail;
+            container.classList.remove('hidden');
+        }
+
+        function updateProgress(percent, detail = '') {
+            const fill = document.getElementById('progress-bar-fill');
+            const detailEl = document.getElementById('progress-detail');
+
+            fill.style.width = `${Math.min(100, Math.max(0, percent))}%`;
+            if (detail) detailEl.textContent = detail;
+        }
+
+        function hideProgress() {
+            const container = document.getElementById('progress-container');
+            container.classList.add('hidden');
+        }
+
+        // ==========================================
+        // Search Highlighting Functions
+        // ==========================================
+        function highlightSearchTerms(text, query, cssClass = 'search-highlight') {
+            if (!text || !query || query.trim() === '') {
+                return escapeHtml(text);
+            }
+
+            const escaped = escapeHtml(text);
+            const terms = query.trim().toLowerCase().split(/\s+/).filter(t => t.length > 1);
+
+            if (terms.length === 0) return escaped;
+
+            // Build regex pattern for all terms
+            const pattern = terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+            const regex = new RegExp(`(${pattern})`, 'gi');
+
+            return escaped.replace(regex, `<span class="${cssClass}">$1</span>`);
+        }
+
+        function highlightBodyText(html, query) {
+            if (!html || !query || query.trim() === '') {
+                return html;
+            }
+
+            const terms = query.trim().toLowerCase().split(/\s+/).filter(t => t.length > 1);
+            if (terms.length === 0) return html;
+
+            // More careful replacement that avoids breaking HTML tags
+            let result = html;
+            for (const term of terms) {
+                const escapedTerm = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                // Only match text outside of HTML tags
+                const regex = new RegExp(`(?<![<\\w])\\b(${escapedTerm})\\b(?![^<]*>)`, 'gi');
+                result = result.replace(regex, '<span class="search-highlight-body">$1</span>');
+            }
+
+            return result;
+        }
+
+        // ==========================================
+        // Thread Grouping Functions
+        // ==========================================
+        function normalizeSubject(subject) {
+            if (!subject) return '';
+            // Remove common reply/forward prefixes and normalize
+            return subject
+                .replace(/^(re|fwd?|fw):\s*/gi, '')
+                .replace(/^(re|fwd?|fw)\[\d+\]:\s*/gi, '')
+                .trim()
+                .toLowerCase();
+        }
+
+        function groupEmailsByThread(emailList) {
+            const threads = new Map();
+
+            emailList.forEach((email, index) => {
+                const normalizedSubject = normalizeSubject(email.subject);
+                const threadKey = normalizedSubject || `standalone_${index}`;
+
+                if (!threads.has(threadKey)) {
+                    threads.set(threadKey, {
+                        subject: email.subject,
+                        emails: [],
+                        latestDate: email.date_sent
+                    });
+                }
+
+                threads.get(threadKey).emails.push(email);
+
+                // Update latest date for thread sorting
+                if (email.date_sent > threads.get(threadKey).latestDate) {
+                    threads.get(threadKey).latestDate = email.date_sent;
+                }
+            });
+
+            // Convert to array and sort by latest date
+            return Array.from(threads.values())
+                .filter(t => t.emails.length > 0)
+                .sort((a, b) => {
+                    const dateA = a.latestDate || '';
+                    const dateB = b.latestDate || '';
+                    return dateB.localeCompare(dateA);
+                });
+        }
+
+        function renderThreadedEmailList() {
+            const container = document.getElementById('email-list-content');
+            container.innerHTML = '';
+
+            if (emails.length === 0) {
+                container.innerHTML = '<div class="no-results">No emails found</div>';
+                return;
+            }
+
+            const threads = groupEmailsByThread(emails);
+
+            threads.forEach((thread, threadIndex) => {
+                if (thread.emails.length === 1) {
+                    // Single email, no thread grouping needed
+                    const item = createEmailListItem(thread.emails[0], threadIndex);
+                    container.appendChild(item);
+                } else {
+                    // Create thread header
+                    const threadDiv = document.createElement('div');
+                    threadDiv.className = 'thread-container';
+
+                    const header = document.createElement('div');
+                    header.className = 'thread-header';
+                    header.innerHTML = `
+                        <span class="thread-toggle">▼</span>
+                        <span>${highlightSearchTerms(thread.subject || 'No Subject', searchQuery)}</span>
+                        <span class="thread-count">${thread.emails.length} messages</span>
+                    `;
+
+                    const threadGroup = document.createElement('div');
+                    threadGroup.className = 'thread-group';
+
+                    // Sort thread emails by date (newest first within thread)
+                    thread.emails.sort((a, b) => {
+                        const dateA = a.date_sent || '';
+                        const dateB = b.date_sent || '';
+                        return dateB.localeCompare(dateA);
+                    });
+
+                    thread.emails.forEach((email, emailIndex) => {
+                        const item = createEmailListItem(email, emailIndex);
+                        threadGroup.appendChild(item);
+                    });
+
+                    // Toggle thread collapse
+                    header.addEventListener('click', () => {
+                        const toggle = header.querySelector('.thread-toggle');
+                        toggle.classList.toggle('collapsed');
+                        threadGroup.style.display = toggle.classList.contains('collapsed') ? 'none' : 'block';
+                    });
+
+                    threadDiv.appendChild(header);
+                    threadDiv.appendChild(threadGroup);
+                    container.appendChild(threadDiv);
+                }
+            });
+        }
+
+        // ==========================================
+        // Virtual Scrolling
+        // ==========================================
+        const VIRTUAL_ITEM_HEIGHT = 72; // Height of each email item in pixels
+        const VIRTUAL_BUFFER = 5; // Number of items to render above/below viewport
+
+        function initVirtualScroll() {
+            const container = document.getElementById('email-list-content');
+            const wrapper = container.parentElement;
+
+            // Only use virtual scroll for large lists
+            if (emails.length < 200) {
+                virtualScrollState = null;
+                return false;
+            }
+
+            virtualScrollState = {
+                itemHeight: VIRTUAL_ITEM_HEIGHT,
+                totalHeight: emails.length * VIRTUAL_ITEM_HEIGHT,
+                visibleStart: 0,
+                visibleEnd: 0,
+                container: container,
+                wrapper: wrapper
+            };
+
+            // Set up container for virtual scrolling
+            container.innerHTML = '';
+            container.style.position = 'relative';
+            container.style.height = `${virtualScrollState.totalHeight}px`;
+
+            // Add scroll listener
+            wrapper.addEventListener('scroll', debounce(handleVirtualScroll, 16));
+
+            // Initial render
+            handleVirtualScroll();
+
+            return true;
+        }
+
+        function handleVirtualScroll() {
+            if (!virtualScrollState || emails.length < 200) return;
+
+            const wrapper = virtualScrollState.wrapper;
+            const scrollTop = wrapper.scrollTop;
+            const viewportHeight = wrapper.clientHeight;
+
+            // Calculate visible range
+            const startIndex = Math.max(0, Math.floor(scrollTop / virtualScrollState.itemHeight) - VIRTUAL_BUFFER);
+            const endIndex = Math.min(emails.length, Math.ceil((scrollTop + viewportHeight) / virtualScrollState.itemHeight) + VIRTUAL_BUFFER);
+
+            // Only re-render if range changed significantly
+            if (startIndex === virtualScrollState.visibleStart && endIndex === virtualScrollState.visibleEnd) {
+                return;
+            }
+
+            virtualScrollState.visibleStart = startIndex;
+            virtualScrollState.visibleEnd = endIndex;
+
+            renderVirtualItems(startIndex, endIndex);
+        }
+
+        function renderVirtualItems(startIndex, endIndex) {
+            const container = virtualScrollState.container;
+            container.innerHTML = '';
+
+            // Create a positioned container for visible items
+            const visibleContainer = document.createElement('div');
+            visibleContainer.style.position = 'absolute';
+            visibleContainer.style.top = `${startIndex * virtualScrollState.itemHeight}px`;
+            visibleContainer.style.left = '0';
+            visibleContainer.style.right = '0';
+
+            for (let i = startIndex; i < endIndex && i < emails.length; i++) {
+                const item = createEmailListItem(emails[i], i);
+                item.style.height = `${virtualScrollState.itemHeight}px`;
+                item.style.boxSizing = 'border-box';
+                visibleContainer.appendChild(item);
+            }
+
+            container.appendChild(visibleContainer);
+        }
 
         // Initialize application
         async function initApp() {
@@ -720,9 +1117,15 @@
             console.log('Starting background indexing of all chunks...');
             const totalChunks = chunkLoader.manifest.chunks.length;
 
+            // Show progress indicator
+            showProgress('Indexing emails for search...', `0 of ${totalChunks} chunks`);
+
             // Index chunks one at a time in the background
             for (let i = 0; i < totalChunks; i++) {
-                if (indexedChunks.has(i)) continue;
+                if (indexedChunks.has(i)) {
+                    updateProgress((i + 1) / totalChunks * 100, `${i + 1} of ${totalChunks} chunks`);
+                    continue;
+                }
 
                 // Use requestIdleCallback if available, otherwise setTimeout
                 await new Promise(resolve => {
@@ -731,6 +1134,7 @@
                             try {
                                 const chunkData = await chunkLoader.loadChunk(i);
                                 await indexChunkContent(i, chunkData);
+                                updateProgress((i + 1) / totalChunks * 100, `${i + 1} of ${totalChunks} chunks`);
                             } catch (error) {
                                 console.warn(`Failed to index chunk ${i}:`, error);
                             }
@@ -741,6 +1145,7 @@
                             try {
                                 const chunkData = await chunkLoader.loadChunk(i);
                                 await indexChunkContent(i, chunkData);
+                                updateProgress((i + 1) / totalChunks * 100, `${i + 1} of ${totalChunks} chunks`);
                             } catch (error) {
                                 console.warn(`Failed to index chunk ${i}:`, error);
                             }
@@ -751,6 +1156,7 @@
             }
 
             console.log(`Background indexing complete: ${indexedChunks.size}/${totalChunks} chunks indexed`);
+            hideProgress();
             updateSearchPlaceholder();
         }
 
@@ -969,13 +1375,27 @@
         function renderEmailList() {
             const container = document.getElementById('email-list-content');
             container.innerHTML = '';
-            
+            container.style.position = '';
+            container.style.height = '';
+
             if (emails.length === 0) {
                 container.innerHTML = '<div class="no-results">No emails found</div>';
                 return;
             }
-            
-            // For performance, render all emails (virtual scrolling can be added later for very large lists)
+
+            // Use thread grouping if enabled
+            if (groupByThread) {
+                renderThreadedEmailList();
+                return;
+            }
+
+            // Use virtual scrolling for large lists (200+ emails)
+            if (emails.length >= 200 && initVirtualScroll()) {
+                console.log(`Using virtual scroll for ${emails.length} emails`);
+                return;
+            }
+
+            // Standard rendering for smaller lists
             emails.forEach((email, index) => {
                 const item = createEmailListItem(email, index);
                 container.appendChild(item);
@@ -988,26 +1408,31 @@
             div.className = 'email-item unread'; // Make all emails appear unread for demo
             div.dataset.index = index;
             div.dataset.documentId = email.document_id;
-            
+
             // Format date
             const date = email.date_sent ? new Date(email.date_sent) : null;
             const dateStr = date ? formatDate(date) : '';
-            
+
             // Get sender display name
             const senderDisplay = email.sender_name || email.sender_email || 'Unknown';
-            
+
+            // Use search highlighting if there's an active search query
+            const highlightedSender = highlightSearchTerms(senderDisplay, searchQuery);
+            const highlightedSubject = highlightSearchTerms(email.subject || 'No Subject', searchQuery);
+            const highlightedPreview = highlightSearchTerms(email.preview || '', searchQuery);
+
             div.innerHTML = `
                 <div class="email-checkbox"></div>
-                <div class="email-sender">${escapeHtml(senderDisplay)}</div>
+                <div class="email-sender">${highlightedSender}</div>
                 <div class="email-content">
-                    <div class="email-subject">${escapeHtml(email.subject || 'No Subject')}</div>
-                    <div class="email-preview">${escapeHtml(email.preview || '')}</div>
+                    <div class="email-subject">${highlightedSubject}</div>
+                    <div class="email-preview">${highlightedPreview}</div>
                 </div>
                 <div class="email-date">${dateStr}</div>
             `;
-            
+
             div.addEventListener('click', () => viewEmail(email));
-            
+
             return div;
         }
 
@@ -1168,6 +1593,12 @@
                 sortBy = e.target.value;
                 loadEmailList();
             });
+
+            // Thread grouping toggle
+            document.getElementById('group-threads').addEventListener('change', (e) => {
+                groupByThread = e.target.checked;
+                renderEmailList();
+            });
             
             // Back button
             document.getElementById('back-btn').addEventListener('click', () => {
@@ -1216,20 +1647,25 @@
 
         function formatEmailBody(text) {
             if (!text) return '';
-            
+
             // Convert plain text to HTML
             let html = escapeHtml(text);
-            
+
             // Convert URLs to links
             html = html.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" style="color: #1a73e8;">$1</a>');
-            
+
             // Convert email addresses to links
-            html = html.replace(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g, 
+            html = html.replace(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g,
                 '<a href="mailto:$1" style="color: #1a73e8;">$1</a>');
-            
+
             // Convert line breaks
             html = html.replace(/\n/g, '<br>');
-            
+
+            // Apply search highlighting if there's an active search
+            if (searchQuery && searchQuery.trim()) {
+                html = highlightBodyText(html, searchQuery);
+            }
+
             return html;
         }
 

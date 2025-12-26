@@ -180,6 +180,34 @@ Multiple prefetching strategies for faster email access:
 - **Scroll direction**: Can prefetch in scroll direction (up/down)
 - **Background prefetch**: Optional full collection prefetch for offline use
 
+### Virtual Scrolling
+For large email lists (200+ emails), virtual scrolling renders only visible items:
+- **Performance**: Only renders ~20-30 items instead of thousands
+- **Memory efficient**: Reuses DOM elements as user scrolls
+- **Smooth scrolling**: Maintains scroll position and performance
+- **Auto-enabled**: Kicks in automatically for large collections
+
+### Search Highlighting
+Search terms are highlighted in results:
+- **List view**: Highlights matches in sender, subject, and preview
+- **Email body**: Highlights search terms in full email content
+- **Multi-term**: Supports multiple search terms with separate highlighting
+- **Safe**: HTML-safe highlighting that doesn't break markup
+
+### Thread Grouping
+Emails can be grouped by conversation thread:
+- **Toggle**: "Group threads" checkbox in header
+- **Subject matching**: Groups emails with same subject (ignoring Re:/Fwd: prefixes)
+- **Collapsible**: Thread groups can be expanded/collapsed
+- **Message count**: Shows number of emails in each thread
+
+### Progress Indicators
+Visual feedback for loading and indexing:
+- **Position**: Fixed bottom-right corner indicator
+- **Progress bar**: Shows completion percentage
+- **Status text**: Describes current operation
+- **Auto-hide**: Disappears when operation completes
+
 ## Regex Email Extraction
 
 ### When Tags Are Missing
